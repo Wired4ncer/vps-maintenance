@@ -32,6 +32,8 @@ The script runs 8 stages in sequence:
 - Shows how many packages are available to upgrade
 - Runs `apt upgrade` and reports exactly how many were upgraded
 - Uses non-interactive mode with safe config conflict handling (`--force-confdef`)
+- `needrestart` runs in list-only mode (`NEEDRESTART_MODE=l`): it never restarts services; the report lists what still runs old libraries. A package's own upgrade script can still restart ITS service (e.g. postgresql, openssh-server) — hold packages whose restart is not safe
+- Held packages (`apt-mark hold`) are skipped by the upgrade step and listed in the report when updates are waiting
 
 ### 3. Cleanup
 - `apt autoremove` — removes unneeded dependency packages
@@ -44,13 +46,15 @@ The script runs 8 stages in sequence:
 - Failed SSH login attempts in the last 24 hours — warns if over 50
 - Accounts with empty passwords
 - All currently listening TCP/UDP ports
-- UFW firewall status — warns if not active
+- UFW firewall status — warns unless the status line is exactly `Status: active`
 - UFW orphaned rule detection — warns about allowed ports that have no active listener (rules left from removed services)
 - Whether `unattended-upgrades` is installed
 
 ### 5. Services Check
 - Lists any systemd services in a failed state
 - Detects whether a reboot is required after kernel/lib updates
+- Lists services still running outdated libraries (`needrestart -b`), for a manual restart
+- Lists held packages that have updates waiting
 
 ### 6. SSL Certificate Check
 - Verifies `certbot.timer` is active (auto-renewal enabled)
