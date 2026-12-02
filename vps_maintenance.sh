@@ -72,6 +72,18 @@ else
     SUDO=""
 fi
 
+# Environment for every apt-get call that installs or removes packages.
+# Passed through `env` AFTER sudo: a `VAR=x sudo ...` prefix is stripped by sudo's env_reset,
+# so apt and its hooks would never see it.
+#  - DEBIAN_FRONTEND=noninteractive: no debconf prompts.
+#  - NEEDRESTART_MODE=l: needrestart only LISTS services running old libraries; needrestart never
+#    restarts them. Unattended restarts can take down services that need a human afterwards (a wallet
+#    that must be unlocked, a daemon whose dependants do not come back). Stage 5 reports the list.
+#    NOTE: this does NOT stop a package's own maintainer script from restarting ITS service when that
+#    package is upgraded (e.g. postgresql, openssh-server, docker). Keep such packages on
+#    `apt-mark hold` where a restart is not safe; stage 5 lists held packages with updates waiting.
+APT_ENV=(env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l)
+
 # -- Init log directory (needs root, so do this AFTER the sudo gate) ----------
 $SUDO mkdir -p "$LOG_DIR"
 $SUDO touch "$LOG_FILE" "$REPORT_FILE"
@@ -188,8 +200,7 @@ info "Upgrading packages..."
 # tee to a temp file (not a $(...) capture) so output streams live to the
 # terminal AND we can both parse the summary and check apt's real exit status.
 UPGRADE_TMP=$(mktemp)
-DEBIAN_FRONTEND=noninteractive \
-$SUDO apt-get upgrade -y \
+$SUDO "${APT_ENV[@]}" apt-get upgrade -y \
     -o Dpkg::Options::="--force-confdef" \
     -o Dpkg::Options::="--force-confold" 2>&1 | tee -a "$LOG_FILE" "$UPGRADE_TMP"
 UPGRADE_RC=${PIPESTATUS[0]}
@@ -215,7 +226,7 @@ section "3 . Cleanup"
 
 info "Running autoremove..."
 AUTOREMOVE_TMP=$(mktemp)
-DEBIAN_FRONTEND=noninteractive $SUDO apt-get autoremove -y 2>&1 \
+$SUDO "${APT_ENV[@]}" apt-get autoremove -y 2>&1 \
     | tee -a "$LOG_FILE" "$AUTOREMOVE_TMP"
 AUTOREMOVE_RC=${PIPESTATUS[0]}
 AUTOREMOVE_OUT=$(cat "$AUTOREMOVE_TMP"); rm -f "$AUTOREMOVE_TMP"
@@ -256,7 +267,7 @@ if [[ -n "$ALL_KERNELS" ]]; then
     if [[ -n "$OLD_KERNELS" ]]; then
         KERNEL_COUNT=$(echo "$OLD_KERNELS" | wc -l)
         info "Removing $KERNEL_COUNT old kernel(s)..."
-        echo "$OLD_KERNELS" | xargs $SUDO apt-get purge -y 2>&1 | tee -a "$LOG_FILE"
+        echo "$OLD_KERNELS" | xargs $SUDO "${APT_ENV[@]}" apt-get purge -y 2>&1 | tee -a "$LOG_FILE"
         ok "Old kernels removed"
         result "Old Kernels" "OK  $KERNEL_COUNT removed"
     else
@@ -345,10 +356,12 @@ echo "$PORTS_OUT" | tee -a "$LOG_FILE"
 # UFW firewall
 if command -v ufw &>/dev/null; then
     info "Firewall (ufw) status:"
-    UFW_OUT=$($SUDO ufw status verbose 2>/dev/null)
+    UFW_OUT=$($SUDO env LC_ALL=C ufw status verbose 2>/dev/null)   # C locale: the status text is translated otherwise
     echo "$UFW_OUT" | tee -a "$LOG_FILE"
-    UFW_STATUS=$(echo "$UFW_OUT" | head -1)
-    if echo "$UFW_OUT" | head -1 | grep -qi "active"; then
+    UFW_STATUS=${UFW_OUT%%$'\n'*}            # first line, no pipe (a `| head -1` under pipefail can fail at random)
+    UFW_STATUS=${UFW_STATUS%$'\r'}
+    # Exact match: a substring test for "active" also matches "Status: inactive".
+    if [[ "$UFW_STATUS" == "Status: active" ]]; then
         ok "UFW is active"
         result "Firewall (UFW)" "OK  $UFW_STATUS"
 
@@ -412,8 +425,8 @@ if command -v ufw &>/dev/null; then
             info "Not checked (app profiles / port ranges): $UFW_UNVERIFIABLE_LIST"
         fi
     else
-        warn "UFW is installed but not active"
-        result "Firewall (UFW)" "!!  $UFW_STATUS"
+        warn "UFW is installed but not active (status line: '${UFW_STATUS:-none}')"
+        result "Firewall (UFW)" "!!  ${UFW_STATUS:-no output from ufw status}"
     fi
 else
     warn "ufw not installed -- no host firewall detected"
@@ -461,6 +474,45 @@ if [[ -f /var/run/reboot-required ]]; then
 else
     ok "No reboot required"
     result "Reboot Required" "OK  No"
+fi
+
+# Services still running old libraries (stage 2 ran needrestart in list-only mode, see APT_ENV)
+if [[ -x /usr/sbin/needrestart ]] || command -v needrestart &>/dev/null; then
+    info "Checking for services running outdated libraries (needrestart, list only)..."
+    NR_OUT=$($SUDO env NEEDRESTART_MODE=l /usr/sbin/needrestart -b -r l 2>/dev/null)
+    NR_RC=$?
+    NR_SVC=$(printf '%s\n' "$NR_OUT" | sed -n 's/^NEEDRESTART-SVC: *//p' | tr '\n' ' ' | sed 's/ *$//')
+    if (( NR_RC != 0 )); then
+        warn "needrestart -b failed (exit $NR_RC)"
+        result "Services On Old Libs" "!!  needrestart failed (exit $NR_RC)"
+    elif [[ -n "$NR_SVC" ]]; then
+        warn "Services running outdated libraries (NOT restarted by this script): $NR_SVC"
+        info "Restart them by hand when it is safe (services that need a human afterwards: follow their runbook)"
+        result "Services On Old Libs" "!!  $NR_SVC"
+    else
+        ok "No service runs outdated libraries"
+        result "Services On Old Libs" "OK  None"
+    fi
+else
+    warn "needrestart not installed -- services on outdated libraries NOT checked"
+    result "Services On Old Libs" "!!  needrestart not installed (not checked)"
+fi
+
+# Held packages: apt-get upgrade skips them, so their updates wait for a manual (runbook) upgrade
+HELD=$(apt-mark showhold 2>/dev/null | sort -u)
+if [[ -z "$HELD" ]]; then
+    result "Held Packages" "OK  None"
+else
+    UPG_NAMES=$($SUDO apt list --upgradable 2>/dev/null | tail -n +2 | cut -d/ -f1 | sort -u)
+    HELD_PENDING=$(comm -12 <(printf '%s\n' "$HELD") <(printf '%s\n' "$UPG_NAMES") | tr '\n' ' ' | sed 's/ *$//')
+    HELD_N=$(printf '%s\n' "$HELD" | grep -c .)
+    info "Held packages ($HELD_N): $(printf '%s\n' "$HELD" | tr '\n' ' ')"
+    if [[ -n "$HELD_PENDING" ]]; then
+        warn "Held packages with updates waiting (upgrade by hand, per runbook): $HELD_PENDING"
+        result "Held Packages" "!!  updates waiting: $HELD_PENDING"
+    else
+        result "Held Packages" "OK  $HELD_N held, no updates waiting"
+    fi
 fi
 
 # =============================================================================
